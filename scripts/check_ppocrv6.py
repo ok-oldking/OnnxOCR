@@ -33,6 +33,7 @@ def check(output):
     with zipfile.ZipFile(wheels[0]) as wheel, tarfile.open(sdists[0], "r:gz") as sdist:
         entries = set(wheel.namelist())
         require(assets <= entries, f"Wheel is missing assets: {assets - entries}")
+        require(not any(path.lower().endswith((".ttf", ".otf", ".ttc")) for path in entries), "Wheel must not ship fonts")
         models = {path for path in entries if path.endswith(".onnx")}
         require(models == {path for path in assets if path.endswith(".onnx")}, "Wheel has unexpected model files")
         metadata_paths = [path for path in entries if path.endswith(".dist-info/METADATA")]
@@ -43,6 +44,7 @@ def check(output):
         members = {member.name: member for member in sdist.getmembers() if member.isfile()}
         source_assets = {path[len(prefix):] for path in members if path.startswith(prefix)}
         require(assets <= source_assets, "Source distribution is missing model assets")
+        require(not any(path.lower().endswith((".ttf", ".otf", ".ttc")) for path in source_assets), "Source distribution must not ship fonts")
         require({path for path in source_assets if path.endswith(".onnx")} == models, "Source distribution has unexpected models")
         # Check every shipped Python module and data asset survives the sdist.
         for path in assets | {path for path in entries if path.startswith("onnxocr/") and path.endswith(".py")}:
@@ -55,7 +57,7 @@ def check(output):
         dictionary = wheel.read("onnxocr/models/ppocrv6/small/ppocrv6_dict.txt")
         require(hashlib.sha256(dictionary).hexdigest() == manifest["dictionary_sha256"], "Wrong dictionary hash in wheel")
         require(len(dictionary.decode("utf-8").splitlines()) == 18708, "Wrong v6 small dictionary size")
-        print(f"Validated {name} {version}: wheel and sdist contain the small pair, dictionary, classifier and font.")
+        print(f"Validated {name} {version}: wheel and sdist contain the small pair, dictionary and classifier, with no fonts.")
     return wheels[0]
 
 

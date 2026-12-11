@@ -1,8 +1,8 @@
 # Shared dependencies and metadata are inherited from the root pyproject.toml.
-# This profile has an independent version and release tag: ppocrv6-v0.0.1.
+# This profile has an independent version and release tag: ppocrv6-v0.0.2.
 [project]
 name = "onnxocr-ppocrv6"
-version = "0.0.1"
+version = "0.0.2"
 description = "ONNX-based OCR with bundled PP-OCRv6 small models."
 readme = "Readme_v6.md"
 
@@ -12,7 +12,6 @@ character-dictionary = "ppocrv6_dict.txt"
 
 [tool.setuptools.package-data]
 onnxocr = [
-    "fonts/simfang.ttf",
     "models/ppocrv6/small/ppocrv6_dict.txt",
     "models/ppocrv6/small/manifest.json",
     "models/ppocrv6/small/det/det.onnx",

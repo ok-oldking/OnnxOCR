@@ -43,9 +43,10 @@ Enable OpenVINO with `use_openvino=True` and optional NPU selection with
 The existing inference thresholds and preprocessing are retained.
 
 The wheel contains only the small detector/recognizer, dictionary, provenance
-manifest, inference configurations, optional classifier, and rendering font.
-V6 tiny/medium and the v5 detector/recognizer are excluded. The API and OCR
-result format are the same as v5.
+manifest, inference configurations and optional classifier. V6 tiny/medium, the
+v5 detector/recognizer and the visualization font are excluded; pass your own
+`font_path` to the drawing helpers. The API and OCR result format are the same
+as v5.
 
 ## Build and release
 
@@ -63,7 +64,7 @@ The independent version is in `packaging/ppocrv6.toml`. The build script stages
 the shared source and selected assets without rewriting the v5 project.
 Both a source distribution and a wheel are emitted into `dist/ppocrv6/`.
 
-To release version `0.0.1`, push tag `ppocrv6-v0.0.1`. The
+To release version `0.0.2`, push tag `ppocrv6-v0.0.2`. The
 `.github/workflows/publish-v6.yml` workflow checks the tag against the v6
 profile, downloads pinned official small models, builds and validates the
 distributions, installs and tests the wheel, and publishes through PyPI
