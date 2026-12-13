@@ -55,10 +55,18 @@ def predictor_options(args):
             DEFAULT_OPENVINO_CPU_CACHE_CAPACITY,
         ),
         "cpu_threads": getattr(args, "cpu_threads", None),
+        "share_inputs": getattr(args, "share_inputs", True),
+        "onnx_session_factory": getattr(args, "onnx_session_factory", None),
     }
 
 
 class PredictBase(object):
+    @property
+    def share_inputs(self):
+        # The copying OpenVINO dispatcher writes into the previously bound
+        # tensor. Never switch a live queue back to copying after sharing.
+        return self._share_inputs
+
     def __init__(
         self,
         model_dir,
@@ -69,8 +77,12 @@ class PredictBase(object):
         openvino_num_requests=1,
         openvino_cpu_cache_capacity=DEFAULT_OPENVINO_CPU_CACHE_CAPACITY,
         cpu_threads=None,
+        share_inputs=True,
+        npu_rec_width=960,
+        onnx_session_factory=None,
     ):
         self.is_openvino = use_openvino
+        self._share_inputs = bool(share_inputs)
         if logger is None:
             logger = logging.getLogger('onnxocr')
             if not logger.handlers:
@@ -81,6 +93,8 @@ class PredictBase(object):
                 handler.setFormatter(formatter)
                 logger.addHandler(handler)
         self.logger = logger
+        if self.is_openvino and onnx_session_factory is not None:
+            raise ValueError("onnx_session_factory requires use_openvino=False")
         if self.is_openvino:
             import openvino as ov
             core = ov.Core()
@@ -131,7 +145,7 @@ class PredictBase(object):
                             if "det" in model_dir.lower():
                                 self.force_shape = (1, 3, 960, 960)
                             elif "rec" in model_dir.lower():
-                                self.force_shape = (1, 3, 48, 960)
+                                self.force_shape = (1, 3, 48, npu_rec_width if device == "NPU" else 960)
                             elif "cls" in model_dir.lower():
                                 self.force_shape = (1, 3, 48, 192)
 
@@ -178,9 +192,18 @@ class PredictBase(object):
             )
         else:
             import onnxruntime
-            self.session = self._load_onnxruntime_session(
-                onnxruntime, model_dir, cpu_threads
-            )
+            if onnx_session_factory is None:
+                self.session = self._load_onnxruntime_session(
+                    onnxruntime, model_dir, cpu_threads
+                )
+            else:
+                # Provider-specific graphs must not reuse the optimized CPU cache.
+                options = self._onnxruntime_session_options(onnxruntime, cpu_threads)
+                self.session = onnx_session_factory(model_dir, options)
+                self.model_dir = str(model_dir)
+                shape = self.session.get_inputs()[0].shape
+                if len(shape) == 4 and all(isinstance(d, int) and d > 0 for d in shape):
+                    self.force_shape = tuple(shape)
 
     def _onnxruntime_session_options(self, onnxruntime, cpu_threads):
         options = onnxruntime.SessionOptions()
@@ -228,6 +251,11 @@ class PredictBase(object):
     @staticmethod
     def _on_openvino_complete(infer_request, job):
         try:
+            if job.get("decode") is not None:
+                # Decode while the queue still owns this request. Only strings
+                # and scalar scores escape the callback, never tensor views.
+                job["outputs"] = job["decode"](infer_request.output_tensors[0].data)
+                return
             # InferRequests are reused as soon as the callback returns, so each
             # caller must own a copy of its outputs.
             job["outputs"] = [
@@ -239,32 +267,49 @@ class PredictBase(object):
         finally:
             job["done"].set()
 
-    def _run_openvino_async(self, input_feed):
-        job = {"done": threading.Event(), "outputs": None, "error": None}
+    def _run_openvino_async(self, input_feed, *, decode=None):
+        job = {"done": threading.Event(), "outputs": None, "error": None,
+               "decode": decode,
+               "inputs": input_feed if self.share_inputs else None}
 
         # AsyncInferQueue handles request reuse. Serialize only submission so
         # concurrent Python callers cannot race its flow-control operation.
+        # Keep the caller's scratch tensor alive until the request completes.
+        # OpenVINO copies unsupported layouts/dtypes itself. Output storage
+        # belongs to the queue and must still be copied in the callback.
         with self._async_submit_lock:
             self._async_queue.start_async(
-                input_feed, userdata=job, share_inputs=False
+                input_feed, userdata=job, share_inputs=self.share_inputs
             )
-
-        job["done"].wait()
+        try:
+            job["done"].wait()
+        except BaseException:
+            # An interrupted caller may immediately reuse this thread's buffer.
+            if self.share_inputs:
+                job["done"].wait()
+            raise
         if job["error"] is not None:
             raise RuntimeError(
                 "OpenVINO asynchronous inference failed"
             ) from job["error"]
         return job["outputs"]
 
-    def run(self, output_name, input_feed):
+    def _infer_chunk(self, input_feed, *, decode=None):
         if self.is_openvino:
+            return self._run_openvino_async(input_feed, decode=decode)
+        outputs = self.session.run(None, input_feed)
+        return decode(outputs[0]) if decode is not None else outputs
+
+    def run(self, output_name, input_feed):
+        if self.is_openvino or getattr(self, "force_shape", None):
             # Handle NPU/Static shape force
             force_shape = getattr(self, "force_shape", None)
-            if (getattr(self, "is_npu", False) or force_shape) and force_shape:
+            if force_shape:
                 target_b, target_c, target_h, target_w = force_shape
                 input_batch_size = next(iter(input_feed.values())).shape[0]
                 
-                all_outputs = [[] for _ in self.session.outputs]
+                outputs = self.session.outputs if self.is_openvino else self.session.get_outputs()
+                all_outputs = [[] for _ in outputs]
                 
                 for i in range(0, input_batch_size, target_b):
                     current_feed = {}
@@ -322,7 +367,7 @@ class PredictBase(object):
                                 for _ in range(target_b):
                                     batch_resize_info.append((target_h, target_w, target_h, target_w))
                     
-                    chunk_results = self._run_openvino_async(current_feed)
+                    chunk_results = self._infer_chunk(current_feed)
                     actual_count = min(target_b, input_batch_size - i)
                     
                     for j, res in enumerate(chunk_results):
@@ -367,7 +412,7 @@ class PredictBase(object):
                         else:
                             all_outputs[j].append(res[:actual_count])
                 
-                return [np.concatenate(outs, axis=0) for outs in all_outputs]
+                return [outs[0] if len(outs) == 1 else np.concatenate(outs, axis=0) for outs in all_outputs]
 
             outputs = self._run_openvino_async(input_feed)
             
@@ -389,8 +434,9 @@ class PredictBase(object):
                 else:
                     processed_outputs.append(res)
             return processed_outputs
-        else:
-            return self.session.run(output_name, input_feed)
+        # session.run already reads contiguous float32 NumPy inputs in place;
+        # an explicit io_binding measured no faster.
+        return self.session.run(output_name, input_feed)
 
     def get_output_name(self):
         output_name = []

@@ -1,6 +1,5 @@
 import numpy as np
 import cv2
-import sys
 import math
 
 
@@ -8,7 +7,7 @@ class NormalizeImage(object):
     """ normalize image such as substract mean, divide std
     """
 
-    def __init__(self, scale=None, mean=None, std=None, order='chw', **kwargs):
+    def __init__(self, scale=None, mean=None, std=None, order='chw', to_chw=False, **kwargs):
         if isinstance(scale, str):
             scale = eval(scale)
         self.scale = np.float32(scale if scale is not None else 1.0 / 255.0)
@@ -18,6 +17,10 @@ class NormalizeImage(object):
         shape = (3, 1, 1) if order == 'chw' else (1, 1, 3)
         self.mean = np.array(mean).reshape(shape).astype('float32')
         self.std = np.array(std).reshape(shape).astype('float32')
+        self.to_chw = to_chw
+        if to_chw:
+            values = np.arange(256, dtype=np.float32)[None, :] * self.scale
+            self.tables = (values - self.mean.reshape(3, 1)) / self.std.reshape(3, 1)
 
     def __call__(self, data):
         img = data['image']
@@ -26,13 +29,19 @@ class NormalizeImage(object):
             img = np.array(img)
         assert isinstance(img,
                           np.ndarray), "invalid input 'img' in NormalizeImage"
+        if self.to_chw and img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3:
+            out = np.empty((3, *img.shape[:2]), dtype=np.float32)
+            for channel, table, plane in zip(cv2.split(img), self.tables, out):
+                cv2.LUT(channel, table, dst=plane)
+            data['image'] = out
+            return data
         # Same arithmetic as (img * scale - mean) / std, in place to avoid
         # three full-size temporary arrays.
         out = img.astype('float32')
         out *= self.scale
         out -= self.mean
         out /= self.std
-        data['image'] = out
+        data['image'] = out.transpose(2, 0, 1) if self.to_chw else out
         return data
 
 
@@ -101,9 +110,14 @@ class DetResizeForTest(object):
         return(tuple):
             img, (ratio_h, ratio_w)
         """
-        limit_side_len = self.limit_side_len
-        h, w, c = img.shape
+        h, w = img.shape[:2]
+        resize_h, resize_w = self.type0_size(h, w)
+        img = cv2.resize(img, (resize_w, resize_h))
+        return img, [resize_h / float(h), resize_w / float(w)]
 
+    def type0_size(self, h, w):
+        """Target (h, w): limit the side length, then round to a multiple of 32."""
+        limit_side_len = self.limit_side_len
         # limit the max side
         if self.limit_type == 'max':
             if max(h, w) > limit_side_len:
@@ -131,16 +145,7 @@ class DetResizeForTest(object):
         resize_h = max(int(round(resize_h / 32) * 32), 32)
         resize_w = max(int(round(resize_w / 32) * 32), 32)
 
-        try:
-            if int(resize_w) <= 0 or int(resize_h) <= 0:
-                return None, (None, None)
-            img = cv2.resize(img, (int(resize_w), int(resize_h)))
-        except:
-            print(img.shape, resize_w, resize_h)
-            sys.exit(0)
-        ratio_h = resize_h / float(h)
-        ratio_w = resize_w / float(w)
-        return img, [ratio_h, ratio_w]
+        return resize_h, resize_w
 
     def resize_image_type2(self, img):
         h, w, _ = img.shape

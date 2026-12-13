@@ -22,9 +22,9 @@ class TextDetector(PredictBase):
                     "mean": [0.485, 0.456, 0.406],
                     "scale": "1./255.",
                     "order": "hwc",
+                    "to_chw": True,
                 }
             },
-            {"ToCHWImage": None},
             {"KeepKeys": {"keep_keys": ["image", "shape"]}},
         ]
         postprocess_params = {}
@@ -87,16 +87,19 @@ class TextDetector(PredictBase):
             dt_boxes_new.append(self.clip_det_res(box, img_height, img_width))
         return np.array(dt_boxes_new)
 
-    def __call__(self, img):
-        image_shape = img.shape
+    def _prepare_input(self, img):
         data = transform({"image": img}, self.preprocess_op)
         if data is None or data[0] is None:
             return None
         img, shape_list = data
-        # The network needs a contiguous NCHW batch of one.
-        img = np.ascontiguousarray(img[np.newaxis])
-        shape_list = np.expand_dims(shape_list, axis=0)
+        return np.ascontiguousarray(img[np.newaxis]), np.expand_dims(shape_list, axis=0)
 
+    def __call__(self, img):
+        image_shape = img.shape
+        data = self._prepare_input(img)
+        if data is None:
+            return None
+        img, shape_list = data
         input_feed = self.get_input_feed(self.det_input_name, img)
         outputs = self.run(self.det_output_name, input_feed=input_feed)
 

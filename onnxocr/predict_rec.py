@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 import math
+import threading
 from PIL import Image
 
 
@@ -9,8 +10,13 @@ from .predict_base import PredictBase, predictor_options
 
 
 class TextRecognizer(PredictBase):
-    def __init__(self, args):
-        super().__init__(args.rec_model_dir, **predictor_options(args))
+    # One 6 x 3 x 48 x 960 float32 batch fits. Don't pin unusually long lines.
+    _MAX_BATCH_BYTES = 4 * 1024 * 1024
+    _NORMALIZE = (np.arange(256, dtype=np.float32) / 255 - 0.5) / 0.5
+
+    def __init__(self, args, *, npu_width=960):
+        super().__init__(args.rec_model_dir, npu_rec_width=npu_width, **predictor_options(args))
+        self._scratch = threading.local()
         self.rec_image_shape = [int(v) for v in args.rec_image_shape.split(",")]
         self.rec_batch_num = args.rec_batch_num
         self.rec_algorithm = args.rec_algorithm
@@ -22,6 +28,22 @@ class TextRecognizer(PredictBase):
         # 初始化模型
         self.rec_input_name = self.get_input_name()
         self.rec_output_name = self.get_output_name()
+        self._decode_in_request = False
+        if len(self.rec_input_name) == 1:
+            if self.is_openvino:
+                self._decode_in_request = self.session.outputs[0].partial_shape.rank == 3
+            elif getattr(self, "force_shape", None):
+                self._decode_in_request = len(self.session.get_outputs()[0].shape) == 3
+        self._short = None
+        if (npu_width == 960 and getattr(args, "npu_short_lines", False)
+                and getattr(self, "is_npu", False) and self.rec_image_shape == [3, 48, 320]):
+            try:
+                short = TextRecognizer(args, npu_width=320)
+                if short.is_npu and short.force_shape == (1, 3, 48, 320):
+                    self._short = short
+            except Exception as exc:
+                self.logger.warning(f"Short-line NPU model unavailable, using regular recognizer: {exc}")
+        self._retry_score = getattr(args, "drop_score", 0.5)
 
     def resize_norm_img(self, img, max_wh_ratio):
         imgC, imgH, imgW = self.rec_image_shape
@@ -52,7 +74,7 @@ class TextRecognizer(PredictBase):
             return resized_image
 
         imgW = self.padded_width(max_wh_ratio)
-        padding_im = np.zeros((imgC, imgH, imgW), dtype=np.float32)
+        padding_im = np.empty((imgC, imgH, imgW), dtype=np.float32)
         return self.resize_norm_img_into(img, padding_im)
 
     def padded_width(self, max_wh_ratio):
@@ -62,20 +84,23 @@ class TextRecognizer(PredictBase):
         return int(self.rec_image_shape[1] * max_wh_ratio)
 
     def resize_norm_img_into(self, img, out):
-        """Resize and normalize one crop into ``out`` (C, H, W), left aligned.
-
-        ``out`` must already hold the padding value (zero).
-        """
+        """Overwrite one (C, H, W) slot, clearing padding left by wider crops."""
         imgC, imgH, imgW = out.shape
         assert imgC == img.shape[2]
         h, w = img.shape[:2]
         resized_w = min(imgW, int(math.ceil(imgH * w / float(h))))
         resized_image = cv2.resize(img, (resized_w, imgH))
         dst = out[:, :, :resized_w]
-        dst[...] = resized_image.transpose((2, 0, 1))
-        dst /= 255
-        dst -= 0.5
-        dst /= 0.5
+        if resized_image.dtype == np.uint8 and imgC == 3:
+            for channel, plane in zip(cv2.split(resized_image), dst):
+                cv2.LUT(channel, self._NORMALIZE, dst=plane)
+        else:
+            dst[...] = resized_image.transpose((2, 0, 1))
+            dst /= 255
+            dst -= 0.5
+            dst /= 0.5
+        if resized_w < imgW:
+            out[:, :, resized_w:] = 0
         return out
 
     def resize_norm_img_vl(self, img, image_shape):
@@ -276,20 +301,62 @@ class TextRecognizer(PredictBase):
 
         return img
 
+    def _batch_buffer(self, shape):
+        """Borrow contiguous storage until the next batch on this caller's thread.
+
+        PredictBase.run waits for inference to finish, including the OpenVINO
+        callback. Concurrent callers must never write into the same input.
+        """
+        count = math.prod(shape)
+        if count * np.dtype(np.float32).itemsize > self._MAX_BATCH_BYTES:
+            return np.empty(shape, dtype=np.float32)
+        storage = getattr(self._scratch, "storage", None)
+        if storage is None or storage.size < count:
+            storage = self._scratch.storage = np.empty(count, dtype=np.float32)
+        return storage[:count].reshape(shape)
+
     def _build_batch(self, crops, max_wh_ratio):
-        """Normalize crops into one zero-padded (N, C, H, W) batch."""
+        """Normalize into a borrowed, zero-padded (N, C, H, W) tensor."""
         if self.rec_algorithm in ("NRTR", "ViTSTR", "RFL"):
             return np.stack([self.resize_norm_img(img, max_wh_ratio) for img in crops])
         imgC, imgH = self.rec_image_shape[:2]
-        batch = np.zeros(
-            (len(crops), imgC, imgH, self.padded_width(max_wh_ratio)),
-            dtype=np.float32,
-        )
+        width = self.padded_width(max_wh_ratio)
+        # Short lines on static OpenVINO models only need right padding. Write
+        # it here to avoid allocating and copying each line again in run().
+        forced = getattr(self, "force_shape", None)
+        target = width
+        if forced and tuple(forced[1:3]) == (imgC, imgH) and forced[3] > width:
+            target = forced[3]
+        batch = self._batch_buffer((len(crops), imgC, imgH, target))
+        if target > width:
+            batch[:, :, :, width:] = 0
         for slot, img in enumerate(crops):
-            self.resize_norm_img_into(img, batch[slot])
+            self.resize_norm_img_into(img, batch[slot, :, :, :width])
         return batch
 
     def __call__(self, img_list):
+        if self._short is None:
+            return self._recognize(img_list)
+        # The short model is opt-in: changing the amount of padding can
+        # change predictions. Never shrink a long line to make it fit.
+        short, regular = [], []
+        for i, img in enumerate(img_list):
+            h, w = img.shape[:2]
+            (short if w * 48 <= h * 320 else regular).append(i)
+        results = [None] * len(img_list)
+        if short:
+            predictions = self._short([img_list[i] for i in short])
+            for i, prediction in zip(short, predictions):
+                if prediction[0] and prediction[1] >= self._retry_score:
+                    results[i] = prediction
+                else:
+                    regular.append(i)
+        if regular:
+            for i, result in zip(regular, self._recognize([img_list[i] for i in regular])):
+                results[i] = result
+        return results
+
+    def _recognize(self, img_list):
         img_num = len(img_list)
         # Aspect ratio of every text line.  Sorting by it keeps each batch's
         # padded width close to its crops' widths.
@@ -308,15 +375,23 @@ class TextRecognizer(PredictBase):
                 [img_list[i] for i in batch_indices], max_wh_ratio
             )
 
-            input_feed = self.get_input_feed(self.rec_input_name, norm_img_batch)
-            outputs = self.run(
-                self.rec_output_name, input_feed=input_feed
-            )
-
-            preds = outputs[0]
-
-            rec_result = self.postprocess_op(preds)
+            rec_result = self._infer_batch(norm_img_batch)
             for rno in range(len(rec_result)):
                 rec_res[indices[beg_img_no + rno]] = rec_result[rno]
 
         return rec_res
+
+    def _infer_batch(self, batch):
+        # Avoid copying and concatenating a full alphabet of probabilities
+        # at every time step. Keep the general adapter for letterboxing.
+        shape = getattr(self, "force_shape", None)
+        if self._decode_in_request and (not shape or (
+                shape[0] == 1 and batch.shape[1:] == tuple(shape[1:]))):
+            count = 1 if shape else len(batch)
+            results = []
+            for start in range(0, len(batch), count):
+                feed = {self.rec_input_name[0]: batch[start:start + count]}
+                results.extend(self._infer_chunk(feed, decode=self.postprocess_op))
+            return results
+        feed = self.get_input_feed(self.rec_input_name, batch)
+        return self.postprocess_op(self.run(self.rec_output_name, input_feed=feed)[0])
