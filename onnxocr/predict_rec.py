@@ -5,20 +5,12 @@ from PIL import Image
 
 
 from .rec_postprocess import CTCLabelDecode
-from .predict_base import PredictBase, DEFAULT_OPENVINO_CPU_CACHE_CAPACITY
+from .predict_base import PredictBase, predictor_options
 
 
 class TextRecognizer(PredictBase):
     def __init__(self, args):
-        super().__init__(
-            args.rec_model_dir,
-            args.use_openvino,
-            getattr(args, "use_npu", False),
-            getattr(args, "logger", None),
-            getattr(args, "force_static_shape", False),
-            getattr(args, "openvino_num_requests", 1),
-            getattr(args, "openvino_cpu_cache_capacity", DEFAULT_OPENVINO_CPU_CACHE_CAPACITY),
-        )
+        super().__init__(args.rec_model_dir, **predictor_options(args))
         self.rec_image_shape = [int(v) for v in args.rec_image_shape.split(",")]
         self.rec_batch_num = args.rec_batch_num
         self.rec_algorithm = args.rec_algorithm
@@ -59,33 +51,32 @@ class TextRecognizer(PredictBase):
             resized_image /= 0.5
             return resized_image
 
-        assert imgC == img.shape[2]
-        imgW = int((imgH * max_wh_ratio))
-
-        # w = self.rec_onnx_session.get_inputs()[0].shape[3:][0]
-        # w = self.rec_onnx_session.get_inputs()[0].shape[3:][0]
-        # print(w)
-        # if w is not None and w > 0:
-        #     imgW = w
-
-        h, w = img.shape[:2]
-        ratio = w / float(h)
-        if math.ceil(imgH * ratio) > imgW:
-            resized_w = imgW
-        else:
-            resized_w = int(math.ceil(imgH * ratio))
-        if self.rec_algorithm == "RARE":
-            if resized_w > self.rec_image_shape[2]:
-                resized_w = self.rec_image_shape[2]
-            imgW = self.rec_image_shape[2]
-        resized_image = cv2.resize(img, (resized_w, imgH))
-        resized_image = resized_image.astype("float32")
-        resized_image = resized_image.transpose((2, 0, 1)) / 255
-        resized_image -= 0.5
-        resized_image /= 0.5
+        imgW = self.padded_width(max_wh_ratio)
         padding_im = np.zeros((imgC, imgH, imgW), dtype=np.float32)
-        padding_im[:, :, 0:resized_w] = resized_image
-        return padding_im
+        return self.resize_norm_img_into(img, padding_im)
+
+    def padded_width(self, max_wh_ratio):
+        """Input width for a batch whose widest crop has ``max_wh_ratio``."""
+        if self.rec_algorithm == "RARE":
+            return self.rec_image_shape[2]
+        return int(self.rec_image_shape[1] * max_wh_ratio)
+
+    def resize_norm_img_into(self, img, out):
+        """Resize and normalize one crop into ``out`` (C, H, W), left aligned.
+
+        ``out`` must already hold the padding value (zero).
+        """
+        imgC, imgH, imgW = out.shape
+        assert imgC == img.shape[2]
+        h, w = img.shape[:2]
+        resized_w = min(imgW, int(math.ceil(imgH * w / float(h))))
+        resized_image = cv2.resize(img, (resized_w, imgH))
+        dst = out[:, :, :resized_w]
+        dst[...] = resized_image.transpose((2, 0, 1))
+        dst /= 255
+        dst -= 0.5
+        dst /= 0.5
+        return out
 
     def resize_norm_img_vl(self, img, image_shape):
 
@@ -285,41 +276,38 @@ class TextRecognizer(PredictBase):
 
         return img
 
+    def _build_batch(self, crops, max_wh_ratio):
+        """Normalize crops into one zero-padded (N, C, H, W) batch."""
+        if self.rec_algorithm in ("NRTR", "ViTSTR", "RFL"):
+            return np.stack([self.resize_norm_img(img, max_wh_ratio) for img in crops])
+        imgC, imgH = self.rec_image_shape[:2]
+        batch = np.zeros(
+            (len(crops), imgC, imgH, self.padded_width(max_wh_ratio)),
+            dtype=np.float32,
+        )
+        for slot, img in enumerate(crops):
+            self.resize_norm_img_into(img, batch[slot])
+        return batch
+
     def __call__(self, img_list):
         img_num = len(img_list)
-        # Calculate the aspect ratio of all text bars
-        width_list = []
-        for img in img_list:
-            width_list.append(img.shape[1] / float(img.shape[0]))
-        # Sorting can speed up the recognition process
-        indices = np.argsort(np.array(width_list))
+        # Aspect ratio of every text line.  Sorting by it keeps each batch's
+        # padded width close to its crops' widths.
+        wh_ratios = [img.shape[1] / float(img.shape[0]) for img in img_list]
+        indices = np.argsort(wh_ratios)
         rec_res = [["", 0.0]] * img_num
         batch_num = self.rec_batch_num
+        imgC, imgH, imgW = self.rec_image_shape[:3]
 
         for beg_img_no in range(0, img_num, batch_num):
-            end_img_no = min(img_num, beg_img_no + batch_num)
-            norm_img_batch = []
-            imgC, imgH, imgW = self.rec_image_shape[:3]
-            max_wh_ratio = imgW / imgH
-            # max_wh_ratio = 0
-            for ino in range(beg_img_no, end_img_no):
-                h, w = img_list[indices[ino]].shape[0:2]
-                wh_ratio = w * 1.0 / h
-                max_wh_ratio = max(max_wh_ratio, wh_ratio)
-            for ino in range(beg_img_no, end_img_no):
-                norm_img = self.resize_norm_img(img_list[indices[ino]], max_wh_ratio)
-                norm_img = norm_img[np.newaxis, :]
-                norm_img_batch.append(norm_img)
+            batch_indices = indices[beg_img_no:beg_img_no + batch_num]
+            max_wh_ratio = max(
+                [imgW / imgH] + [wh_ratios[i] for i in batch_indices]
+            )
+            norm_img_batch = self._build_batch(
+                [img_list[i] for i in batch_indices], max_wh_ratio
+            )
 
-            norm_img_batch = np.concatenate(norm_img_batch)
-            norm_img_batch = norm_img_batch.copy()
-
-            # img = img[:, :, ::-1].transpose(2, 0, 1)
-            # img = img[:, :, ::-1]
-            # img = img.transpose(2, 0, 1)
-            # img = img.astype(np.float32)
-            # img = np.expand_dims(img, axis=0)
-            # print(img.shape)
             input_feed = self.get_input_feed(self.rec_input_name, norm_img_batch)
             outputs = self.run(
                 self.rec_output_name, input_feed=input_feed

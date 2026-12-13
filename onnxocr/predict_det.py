@@ -1,20 +1,12 @@
 import numpy as np
 from .imaug import transform, create_operators
 from .db_postprocess import DBPostProcess
-from .predict_base import PredictBase, DEFAULT_OPENVINO_CPU_CACHE_CAPACITY
+from .predict_base import PredictBase, predictor_options
 
 
 class TextDetector(PredictBase):
     def __init__(self, args):
-        super().__init__(
-            args.det_model_dir,
-            args.use_openvino,
-            getattr(args, "use_npu", False),
-            getattr(args, "logger", None),
-            getattr(args, "force_static_shape", False),
-            getattr(args, "openvino_num_requests", 1),
-            getattr(args, "openvino_cpu_cache_capacity", DEFAULT_OPENVINO_CPU_CACHE_CAPACITY),
-        )
+        super().__init__(args.det_model_dir, **predictor_options(args))
         self.args = args
         self.det_algorithm = args.det_algorithm
         pre_process_list = [
@@ -67,62 +59,50 @@ class TextDetector(PredictBase):
         return rect
 
     def clip_det_res(self, points, img_height, img_width):
-        for pno in range(points.shape[0]):
-            points[pno, 0] = int(min(max(points[pno, 0], 0), img_width - 1))
-            points[pno, 1] = int(min(max(points[pno, 1], 0), img_height - 1))
+        # Clamp into the image, then truncate like int() (values are >= 0).
+        np.clip(points[:, 0], 0, img_width - 1, out=points[:, 0])
+        np.clip(points[:, 1], 0, img_height - 1, out=points[:, 1])
+        if points.dtype.kind == "f":
+            np.floor(points, out=points)
         return points
 
     def filter_tag_det_res(self, dt_boxes, image_shape):
         img_height, img_width = image_shape[0:2]
         dt_boxes_new = []
         for box in dt_boxes:
-            if type(box) is list:
-                box = np.array(box)
-            box = self.order_points_clockwise(box)
+            box = self.order_points_clockwise(np.asarray(box))
             box = self.clip_det_res(box, img_height, img_width)
             rect_width = int(np.linalg.norm(box[0] - box[1]))
             rect_height = int(np.linalg.norm(box[0] - box[3]))
             if rect_width <= 3 or rect_height <= 3:
                 continue
             dt_boxes_new.append(box)
-        dt_boxes = np.array(dt_boxes_new)
-        return dt_boxes
+        return np.array(dt_boxes_new)
 
     def filter_tag_det_res_only_clip(self, dt_boxes, image_shape):
         img_height, img_width = image_shape[0:2]
         dt_boxes_new = []
         for box in dt_boxes:
-            if type(box) is list:
-                box = np.array(box)
-            box = self.clip_det_res(box, img_height, img_width)
-            dt_boxes_new.append(box)
-        dt_boxes = np.array(dt_boxes_new)
-        return dt_boxes
+            box = np.array(box)
+            dt_boxes_new.append(self.clip_det_res(box, img_height, img_width))
+        return np.array(dt_boxes_new)
 
     def __call__(self, img):
-        ori_im = img.copy()
-        data = {"image": img}
-
-        data = transform(data, self.preprocess_op)
+        image_shape = img.shape
+        data = transform({"image": img}, self.preprocess_op)
+        if data is None or data[0] is None:
+            return None
         img, shape_list = data
-        if img is None:
-            return None, 0
-        img = np.expand_dims(img, axis=0)
+        # The network needs a contiguous NCHW batch of one.
+        img = np.ascontiguousarray(img[np.newaxis])
         shape_list = np.expand_dims(shape_list, axis=0)
-        img = img.copy()
 
         input_feed = self.get_input_feed(self.det_input_name, img)
         outputs = self.run(self.det_output_name, input_feed=input_feed)
 
-        preds = {}
-        preds["maps"] = outputs[0]
-
-        post_result = self.postprocess_op(preds, shape_list)
+        post_result = self.postprocess_op({"maps": outputs[0]}, shape_list)
         dt_boxes = post_result[0]["points"]
 
         if self.args.det_box_type == "poly":
-            dt_boxes = self.filter_tag_det_res_only_clip(dt_boxes, ori_im.shape)
-        else:
-            dt_boxes = self.filter_tag_det_res(dt_boxes, ori_im.shape)
-
-        return dt_boxes
+            return self.filter_tag_det_res_only_clip(dt_boxes, image_shape)
+        return self.filter_tag_det_res(dt_boxes, image_shape)

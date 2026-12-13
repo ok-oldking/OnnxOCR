@@ -1,5 +1,6 @@
 import logging
 import hashlib
+import os
 import threading
 from pathlib import Path
 
@@ -30,6 +31,32 @@ def _cache_is_current(model_path, cache_path):
 # line widths produce an almost unbounded set of shapes.  Keep it small.
 DEFAULT_OPENVINO_CPU_CACHE_CAPACITY = 16
 
+# ONNX Runtime defaults to one intra-op thread per core.  The OCR models are
+# small, so past ~8 threads synchronization costs more than it saves, and on
+# hybrid CPUs every run waits for the slowest (efficiency) cores.
+DEFAULT_ONNXRUNTIME_MAX_THREADS = 8
+
+
+def default_cpu_threads():
+    return max(1, min(DEFAULT_ONNXRUNTIME_MAX_THREADS, os.cpu_count() or 1))
+
+
+def predictor_options(args):
+    """Backend options shared by the detector, classifier and recognizer."""
+    return {
+        "use_openvino": args.use_openvino,
+        "use_npu": getattr(args, "use_npu", False),
+        "logger": getattr(args, "logger", None),
+        "force_static_shape": getattr(args, "force_static_shape", False),
+        "openvino_num_requests": getattr(args, "openvino_num_requests", 1),
+        "openvino_cpu_cache_capacity": getattr(
+            args,
+            "openvino_cpu_cache_capacity",
+            DEFAULT_OPENVINO_CPU_CACHE_CAPACITY,
+        ),
+        "cpu_threads": getattr(args, "cpu_threads", None),
+    }
+
 
 class PredictBase(object):
     def __init__(
@@ -41,6 +68,7 @@ class PredictBase(object):
         force_static_shape=False,
         openvino_num_requests=1,
         openvino_cpu_cache_capacity=DEFAULT_OPENVINO_CPU_CACHE_CAPACITY,
+        cpu_threads=None,
     ):
         self.is_openvino = use_openvino
         if logger is None:
@@ -150,36 +178,43 @@ class PredictBase(object):
             )
         else:
             import onnxruntime
-            providers = ['CPUExecutionProvider']
-            model_path = Path(model_dir).resolve()
-            cache_path = _model_cache_path(
-                model_path, "onnxruntime", ".optimized.onnx"
+            self.session = self._load_onnxruntime_session(
+                onnxruntime, model_dir, cpu_threads
             )
 
-            if _cache_is_current(model_path, cache_path):
-                try:
-                    self.session = onnxruntime.InferenceSession(
-                        str(cache_path), providers=providers
-                    )
-                    logger.info(f'onnxruntime loaded cached model: {cache_path}')
-                except Exception as exc:
-                    logger.warning(
-                        f'Failed to load cached ONNX model {cache_path}: {exc}. '
-                        'Rebuilding cache.'
-                    )
-                    cache_path.unlink(missing_ok=True)
-                    self.session = self._create_onnxruntime_session(
-                        onnxruntime, model_path, cache_path, providers
-                    )
-            else:
-                self.session = self._create_onnxruntime_session(
-                    onnxruntime, model_path, cache_path, providers
-                )
+    def _onnxruntime_session_options(self, onnxruntime, cpu_threads):
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = int(cpu_threads or default_cpu_threads())
+        # Idle worker threads otherwise busy-wait after every run, burning CPU
+        # that the host application (often a game) needs, without making OCR
+        # measurably faster.
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        return options
 
-    def _create_onnxruntime_session(
-        self, onnxruntime, model_path, cache_path, providers
-    ):
-        session_options = onnxruntime.SessionOptions()
+    def _load_onnxruntime_session(self, onnxruntime, model_dir, cpu_threads):
+        providers = ['CPUExecutionProvider']
+        model_path = Path(model_dir).resolve()
+        cache_path = _model_cache_path(model_path, "onnxruntime", ".optimized.onnx")
+
+        if _cache_is_current(model_path, cache_path):
+            try:
+                session = onnxruntime.InferenceSession(
+                    str(cache_path),
+                    sess_options=self._onnxruntime_session_options(
+                        onnxruntime, cpu_threads
+                    ),
+                    providers=providers,
+                )
+                self.logger.info(f'onnxruntime loaded cached model: {cache_path}')
+                return session
+            except Exception as exc:
+                self.logger.warning(
+                    f'Failed to load cached ONNX model {cache_path}: {exc}. '
+                    'Rebuilding cache.'
+                )
+                cache_path.unlink(missing_ok=True)
+
+        session_options = self._onnxruntime_session_options(onnxruntime, cpu_threads)
         session_options.graph_optimization_level = (
             onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
         )

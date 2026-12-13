@@ -100,12 +100,16 @@ class ONNXPaddleOcr(TextSystem):
         if det and rec:
             ocr_res = []
             dt_boxes, rec_res = self.__call__(img, cls)
+            if dt_boxes is None:
+                dt_boxes, rec_res = [], []
             tmp_res = [[box.tolist(), res] for box, res in zip(dt_boxes, rec_res)]
             ocr_res.append(tmp_res)
             return ocr_res
         elif det and not rec:
             ocr_res = []
             dt_boxes = self.text_detector(img)
+            if dt_boxes is None:
+                dt_boxes = []
             tmp_res = [box.tolist() for box in dt_boxes]
             ocr_res.append(tmp_res)
             return ocr_res

@@ -1,6 +1,5 @@
 import os
 import cv2
-import copy
 from . import predict_det
 from . import predict_cls
 from . import predict_rec
@@ -33,25 +32,23 @@ class TextSystem(object):
         self.crop_image_res_index += bbox_num
 
     def __call__(self, img, cls=True):
-        ori_im = img.copy()
-        # 文字检测
+        # 文字检测 (detection and cropping only read ``img``)
         dt_boxes = self.text_detector(img)
 
         if dt_boxes is None:
             return None, None
 
-        img_crop_list = []
-
         dt_boxes = sorted_boxes(dt_boxes)
+        if not dt_boxes:
+            return [], []
 
         # 图片裁剪
-        for bno in range(len(dt_boxes)):
-            tmp_box = copy.deepcopy(dt_boxes[bno])
-            if self.args.det_box_type == "quad":
-                img_crop = get_rotate_crop_image(ori_im, tmp_box)
-            else:
-                img_crop = get_minarea_rect_crop(ori_im, tmp_box)
-            img_crop_list.append(img_crop)
+        crop = (
+            get_rotate_crop_image
+            if self.args.det_box_type == "quad"
+            else get_minarea_rect_crop
+        )
+        img_crop_list = [crop(img, box) for box in dt_boxes]
 
         # 方向分类
         if self.use_angle_cls and cls:

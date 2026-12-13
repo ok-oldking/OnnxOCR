@@ -101,7 +101,8 @@ class CTCLabelDecode(BaseRecLabelDecode):
         # if isinstance(preds, paddle.Tensor):
         #     preds = preds.numpy()
         preds_idx = preds.argmax(axis=2)
-        preds_prob = preds.max(axis=2)
+        # Gather the winning probabilities instead of a second full reduction.
+        preds_prob = np.take_along_axis(preds, preds_idx[..., None], axis=2)[..., 0]
         text = self.decode(preds_idx, preds_prob, is_remove_duplicate=True)
         if label is None:
             return text

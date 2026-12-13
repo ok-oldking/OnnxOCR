@@ -26,8 +26,13 @@ class NormalizeImage(object):
             img = np.array(img)
         assert isinstance(img,
                           np.ndarray), "invalid input 'img' in NormalizeImage"
-        data['image'] = (
-            img.astype('float32') * self.scale - self.mean) / self.std
+        # Same arithmetic as (img * scale - mean) / std, in place to avoid
+        # three full-size temporary arrays.
+        out = img.astype('float32')
+        out *= self.scale
+        out -= self.mean
+        out /= self.std
+        data['image'] = out
         return data
 
 

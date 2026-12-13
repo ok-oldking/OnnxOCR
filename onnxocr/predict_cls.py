@@ -1,23 +1,14 @@
 import cv2
-import copy
 import numpy as np
 import math
 
 from .cls_postprocess import ClsPostProcess
-from .predict_base import PredictBase, DEFAULT_OPENVINO_CPU_CACHE_CAPACITY
+from .predict_base import PredictBase, predictor_options
 
 
 class TextClassifier(PredictBase):
     def __init__(self, args):
-        super().__init__(
-            args.cls_model_dir,
-            args.use_openvino,
-            getattr(args, "use_npu", False),
-            getattr(args, "logger", None),
-            getattr(args, "force_static_shape", False),
-            getattr(args, "openvino_num_requests", 1),
-            getattr(args, "openvino_cpu_cache_capacity", DEFAULT_OPENVINO_CPU_CACHE_CAPACITY),
-        )
+        super().__init__(args.cls_model_dir, **predictor_options(args))
         self.cls_image_shape = [int(v) for v in args.cls_image_shape.split(",")]
         self.cls_batch_num = args.cls_batch_num
         self.cls_thresh = args.cls_thresh
@@ -27,57 +18,42 @@ class TextClassifier(PredictBase):
         self.cls_input_name = self.get_input_name()
         self.cls_output_name = self.get_output_name()
 
-    def resize_norm_img(self, img):
+    def resize_norm_img(self, img, out=None):
+        """Resize, normalize and right-pad one crop into ``out`` (C, H, W)."""
         imgC, imgH, imgW = self.cls_image_shape
-        h = img.shape[0]
-        w = img.shape[1]
-        ratio = w / float(h)
-        if math.ceil(imgH * ratio) > imgW:
-            resized_w = imgW
-        else:
-            resized_w = int(math.ceil(imgH * ratio))
+        if out is None:
+            out = np.zeros((imgC, imgH, imgW), dtype=np.float32)
+        h, w = img.shape[:2]
+        resized_w = min(imgW, int(math.ceil(imgH * w / float(h))))
         resized_image = cv2.resize(img, (resized_w, imgH))
-        resized_image = resized_image.astype("float32")
-        if self.cls_image_shape[0] == 1:
-            resized_image = resized_image / 255
+        if imgC == 1:
             resized_image = resized_image[np.newaxis, :]
         else:
-            resized_image = resized_image.transpose((2, 0, 1)) / 255
-        resized_image -= 0.5
-        resized_image /= 0.5
-        padding_im = np.zeros((imgC, imgH, imgW), dtype=np.float32)
-        padding_im[:, :, 0:resized_w] = resized_image
-        return padding_im
+            resized_image = resized_image.transpose((2, 0, 1))
+        dst = out[:, :, :resized_w]
+        dst[...] = resized_image
+        dst /= 255
+        dst -= 0.5
+        dst /= 0.5
+        return out
 
     def __call__(self, img_list):
-        img_list = copy.deepcopy(img_list)
+        # Rotated crops replace list entries; the caller's arrays are untouched.
+        img_list = list(img_list)
         img_num = len(img_list)
-        # Calculate the aspect ratio of all text bars
-        width_list = []
-        for img in img_list:
-            width_list.append(img.shape[1] / float(img.shape[0]))
-        # Sorting can speed up the cls process
-        indices = np.argsort(np.array(width_list))
+        # Sorting by aspect ratio groups similar crops into each batch.
+        indices = np.argsort([img.shape[1] / float(img.shape[0]) for img in img_list])
 
         cls_res = [["", 0.0]] * img_num
         batch_num = self.cls_batch_num
 
         for beg_img_no in range(0, img_num, batch_num):
-
             end_img_no = min(img_num, beg_img_no + batch_num)
-            norm_img_batch = []
-            max_wh_ratio = 0
-
-            for ino in range(beg_img_no, end_img_no):
-                h, w = img_list[indices[ino]].shape[0:2]
-                wh_ratio = w * 1.0 / h
-                max_wh_ratio = max(max_wh_ratio, wh_ratio)
-            for ino in range(beg_img_no, end_img_no):
-                norm_img = self.resize_norm_img(img_list[indices[ino]])
-                norm_img = norm_img[np.newaxis, :]
-                norm_img_batch.append(norm_img)
-            norm_img_batch = np.concatenate(norm_img_batch)
-            norm_img_batch = norm_img_batch.copy()
+            norm_img_batch = np.zeros(
+                (end_img_no - beg_img_no, *self.cls_image_shape), dtype=np.float32
+            )
+            for slot, ino in enumerate(range(beg_img_no, end_img_no)):
+                self.resize_norm_img(img_list[indices[ino]], norm_img_batch[slot])
 
             input_feed = self.get_input_feed(self.cls_input_name, norm_img_batch)
             outputs = self.run(
