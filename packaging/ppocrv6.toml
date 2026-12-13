@@ -1,8 +1,8 @@
 # Shared dependencies and metadata are inherited from the root pyproject.toml.
-# This profile has an independent version and release tag: ppocrv6-v0.0.2.
+# This profile has an independent version and release tag: ppocrv6-v0.0.3.
 [project]
 name = "onnxocr-ppocrv6"
-version = "0.0.2"
+version = "0.0.3"
 description = "ONNX-based OCR with bundled PP-OCRv6 small models."
 readme = "Readme_v6.md"
 
